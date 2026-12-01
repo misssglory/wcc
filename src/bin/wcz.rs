@@ -131,13 +131,42 @@ fn main() -> Result<()> {
     println!("\n\x1b[1;32m✓ Archive created\x1b[0m");
     println!("  \x1b[36mfolders:\x1b[0m {dir_count}");
     println!("  \x1b[36mfiles:\x1b[0m {file_count}");
-    println!("  \x1b[36msize:\x1b[0m {} bytes", size);
+    println!("  \x1b[36msize:\x1b[0m {}", format_human_size(size));
     println!(
         "  \x1b[36moutput:\x1b[0m {}",
         color_filename(&output_path.display().to_string())
     );
 
     Ok(())
+}
+
+/// Format bytes using binary units (KiB, MiB, GiB, ...).
+fn format_human_size(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod size_format_tests {
+    use super::format_human_size;
+
+    #[test]
+    fn displays_human_readable_archive_sizes() {
+        assert_eq!(format_human_size(0), "0 B");
+        assert_eq!(format_human_size(1023), "1023 B");
+        assert_eq!(format_human_size(1024), "1.00 KiB");
+        assert_eq!(format_human_size(1_048_576), "1.00 MiB");
+        assert_eq!(format_human_size(246_453_897), "235.04 MiB");
+    }
 }
 
 fn validate_roots(folders: &[PathBuf]) -> Result<Vec<PathBuf>> {

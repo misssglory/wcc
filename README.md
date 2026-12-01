@@ -577,3 +577,13 @@ cat query.sql | wcc -t sql -o              # reuses saved values
 ```
 
 Password authentication is handled by libpq (such as `~/.pgpass`), not stored by `wcc`. `-o` writes the full ANSI-stripped clipboard-format payload to stdout instead of touching the clipboard; command output/status chatter is suppressed on stdout. Without `-o`, the usual clipboard mode is used. SQL errors are reflected in the exit status. For a literal inline source, use `wcc -t bash 'echo hello'` or `wcc -t sql 'SELECT 1;'`. An explicit `-t` without inline text requires piped/redirected stdin; without `-t`, existing interactive/editor behavior is unchanged.
+
+### Ctrl+C while running an interactive command
+
+After submitting a Bash or PSQL script in `wcc` (no arguments), pressing Ctrl+C now
+interrupts the spawned process group, waits for shutdown output to finish, and
+records all remaining stdout/stderr in the clipboard payload (or stdout with `-o`).
+The reported exit code is `130` for user interruption, even if a Bash trap exits
+with status 0. Processes that ignore Ctrl+C are force-terminated after a 3-second
+grace period to avoid leaving `wcc` hanging. This does **not** change Ctrl+C
+behavior **inside** the editor: it still cancels editing.

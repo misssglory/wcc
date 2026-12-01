@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
@@ -220,6 +220,94 @@ fn spawn_stdin_forwarder(mut child_stdin: ChildStdin) {
             }
         }
     });
+}
+
+// Run a child in a separate process group so Ctrl+C can be forwarded without
+// interrupting wcc before its output has been collected and published.
+#[cfg(unix)]
+fn isolate_command_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn isolate_command_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn signal_command_group(pid: u32, signal: i32) {
+    // Negative PID addresses the process group created by process_group(0).
+    unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+    if let Ok(pid) = i32::try_from(pid) {
+        unsafe { let _ = kill(-pid, signal); }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_command_group(_pid: u32, _signal: i32) {}
+
+// Register SIGINT and SIGTERM while collecting the output. Unlike a blocking
+// `rx.recv()` loop, this periodically checks for interrupts. On Ctrl+C we
+// interrupt the entire child process group, then drain BOTH pipes until EOF,
+// including output emitted by traps/shutdown handlers. An escalation prevents
+// a command that ignores SIGINT from hanging wcc forever.
+fn capture_interruptible_child(mut child: Child, output: bool) -> Result<(String, String, ExitStatus, bool)> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let int_handler = flag::register(SIGINT, Arc::clone(&interrupted))?;
+    let term_handler = flag::register(SIGTERM, Arc::clone(&interrupted))?;
+    let result = (|| -> Result<_> {
+        let stdout = child.stdout.take().context("missing child stdout")?;
+        let stderr = child.stderr.take().context("missing child stderr")?;
+        let (tx, rx) = mpsc::channel();
+        spawn_reader(stdout, tx.clone(), false);
+        spawn_reader(stderr, tx, true);
+
+        let mut out = String::new();
+        let mut err = String::new();
+        let mut sent_interrupt = false;
+        let mut forced_termination = false;
+        let mut interruption_at = None;
+        let mut status = None;
+        let mut streams_closed = false;
+
+        loop {
+            if interrupted.load(Ordering::Relaxed) && !sent_interrupt {
+                sent_interrupt = true;
+                interruption_at = Some(Instant::now());
+                #[cfg(unix)]
+                signal_command_group(child.id(), SIGINT);
+                #[cfg(not(unix))]
+                { let _ = child.kill(); }
+            }
+            if sent_interrupt && !forced_termination
+                && interruption_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+            {
+                forced_termination = true;
+                #[cfg(unix)]
+                signal_command_group(child.id(), signal_hook::consts::signal::SIGKILL);
+                let _ = child.kill();
+            }
+
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(Msg::Stdout(data)) => {
+                    out.push_str(&data);
+                    if !output { print!("{data}"); io::stdout().flush()?; }
+                }
+                Ok(Msg::Stderr(data)) => {
+                    err.push_str(&data);
+                    if !output { eprint!("{data}"); io::stderr().flush()?; }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => streams_closed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if status.is_none() { status = child.try_wait()?; }
+            if streams_closed && status.is_some() { break; }
+        }
+        let status = match status { Some(status) => status, None => child.wait()? };
+        Ok((out, err, status, sent_interrupt))
+    })();
+    signal_hook::low_level::unregister(int_handler);
+    signal_hook::low_level::unregister(term_handler);
+    result
 }
 
 fn strip_ansi_codes(s: &str) -> String {
@@ -561,32 +649,21 @@ fn run_psql_command(sql: &str, user: &str, database: &str, output: bool) -> Resu
     // -w prevents a hidden password prompt from hanging with stdin reserved for SQL.
     let display = format!("psql -X -w -v ON_ERROR_STOP=1 -U {} -d {} -f -\n{}", user, database, sql);
     if !output { eprintln!("\x1b[36m🔧 Running PSQL: user={} database={}\x1b[0m", user, database); }
-    let mut child = Command::new("psql")
-        .args(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-f", "-"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().context("Failed to spawn psql (is PostgreSQL client installed?)")?;
+    let mut command = Command::new("psql");
+    command.args(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-f", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    isolate_command_group(&mut command);
+    let mut child = command.spawn().context("Failed to spawn psql (is PostgreSQL client installed?)")?;
     {
         let mut stdin = child.stdin.take().context("missing psql stdin")?;
         stdin.write_all(sql.as_bytes())?;
     }
-    let stdout = child.stdout.take().context("missing psql stdout")?;
-    let stderr = child.stderr.take().context("missing psql stderr")?;
-    let (tx, rx) = mpsc::channel();
-    spawn_reader(stdout, tx.clone(), false);
-    spawn_reader(stderr, tx, true);
-    let mut out = StreamTail::new();
-    let mut err = StreamTail::new();
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            Msg::Stdout(data) => { out.push(&data); if !output { print!("{data}"); io::stdout().flush()?; } }
-            Msg::Stderr(data) => { err.push(&data); if !output { eprint!("{data}"); io::stderr().flush()?; } }
-        }
-    }
-    let status = child.wait()?;
-    emit_output(&[display], &out.content, &err.content, status.code(), output)?;
-    if !status.success() {
-        if !output { eprintln!("\n✗ PSQL failed with exit code: {} # {}", status.code().unwrap_or(1), Local::now().format("%H:%M:%S %d.%m.%Y")); }
-        std::process::exit(status.code().unwrap_or(1));
+    let (out, err, status, interrupted) = capture_interruptible_child(child, output)?;
+    let code = if interrupted { Some(130) } else { status.code() };
+    emit_output(&[display], &out, &err, code, output)?;
+    if interrupted || !status.success() {
+        if !output { eprintln!("\n✗ PSQL failed with exit code: {} # {}", code.unwrap_or(1), Local::now().format("%H:%M:%S %d.%m.%Y")); }
+        std::process::exit(code.unwrap_or(1));
     }
     if !output { eprintln!("\n✓ PSQL completed; copied SQL output to clipboard"); }
     Ok(())
@@ -638,45 +715,21 @@ fn run_shell_command(command: &str, output: bool) -> Result<()> {
         .stderr(Stdio::null()).status().is_ok() { "bash" } else { "sh" };
     let mut process = Command::new(shell);
     if shell == "bash" { process.arg("-o").arg("pipefail"); }
-    let mut child = process.arg("-c")
+    process.arg("-c")
         .arg(command)
         .env("CARGO_TERM_COLOR", "always")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    isolate_command_group(&mut process);
+    let child = process.spawn()
         .with_context(|| format!("Failed to run shell command: {}", command))?;
 
-    let stdout = child.stdout.take().context("missing stdout")?;
-    let stderr = child.stderr.take().context("missing stderr")?;
-
-    let (tx, rx) = mpsc::channel();
-    spawn_reader(stdout, tx.clone(), false);
-    spawn_reader(stderr, tx, true);
-
-    let mut out = StreamTail::new();
-    let mut err = StreamTail::new();
-
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            Msg::Stdout(s) => {
-                out.push(&s);
-                if !output { print!("{s}"); io::stdout().flush()?; }
-            }
-            Msg::Stderr(s) => {
-                err.push(&s);
-                if !output { eprint!("{s}"); io::stderr().flush()?; }
-            }
-        }
-    }
-
-    let status = child.wait()?;
+    let (out, err, status, interrupted) = capture_interruptible_child(child, output)?;
     let timestamp_local = Local::now().format("%H:%M:%S %d.%m.%Y");
-    let clean_stdout = strip_ansi_codes(&out.content);
-    let clean_stderr = strip_ansi_codes(&err.content);
+    let code = if interrupted { Some(130) } else { status.code() };
+    emit_output(&[command.to_string()], &out, &err, code, output)?;
 
-    emit_output(&[command.to_string()], &clean_stdout, &clean_stderr, status.code(), output)?;
-
-    if status.success() {
+    if status.success() && !interrupted {
         if !output { eprintln!(
             "\n\x1b[1;32m✓ Command completed\x1b[0m # {}",
             timestamp_local
@@ -684,10 +737,10 @@ fn run_shell_command(command: &str, output: bool) -> Result<()> {
     } else {
         if !output { eprintln!(
             "\n\x1b[1;31m✗ Command failed with exit code: {}\x1b[0m # {}",
-            status.code().map(|code| code.to_string()).unwrap_or_else(|| "terminated by signal".into()),
+            code.map(|code| code.to_string()).unwrap_or_else(|| "terminated by signal".into()),
             timestamp_local
         ); }
-        std::process::exit(status.code().unwrap_or(1));
+        std::process::exit(code.unwrap_or(1));
     }
 
     if !output { eprintln!("  Copied to clipboard!"); }
@@ -1589,6 +1642,25 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+mod interrupt_capture_tests {
+    use super::*;
+
+    #[test]
+    fn captures_delayed_stdout_and_stderr_until_eof() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'first\\n'; sleep 0.05; printf 'last\\n'; printf 'warning\\n' >&2"])
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        isolate_command_group(&mut command);
+        let child = command.spawn().expect("spawn test shell");
+        let (stdout, stderr, status, interrupted) = capture_interruptible_child(child, true).unwrap();
+        assert!(status.success());
+        assert!(!interrupted);
+        assert_eq!(stdout, "first\nlast\n");
+        assert_eq!(stderr, "warning\n");
+    }
+}
+
 #[cfg(test)]
 mod multiline_editor_tests {
     #[test]
