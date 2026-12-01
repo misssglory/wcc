@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use arboard::Clipboard;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::{
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags, PopKeyboardEnhancementFlags},
     execute,
@@ -42,11 +42,30 @@ struct Cli {
     #[arg(short = 'o', long = "output", global = true)]
     output: bool,
 
+    /// Interpret piped stdin or the supplied source as Bash or PostgreSQL SQL.
+    #[arg(short = 't', long = "type", value_enum, global = true)]
+    source_type: Option<SourceType>,
+
+    /// PostgreSQL role (SQL mode only); saved for subsequent invocations.
+    #[arg(short = 'U', long = "user", global = true)]
+    pg_user: Option<String>,
+
+    /// PostgreSQL database (SQL mode only); saved for subsequent invocations.
+    #[arg(short = 'd', long = "database", global = true)]
+    pg_database: Option<String>,
+
     #[command(subcommand)]
     command: Option<Mode>,
 
     #[arg(trailing_var_arg = true)]
     cmd: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SourceType {
+    Bash,
+    #[value(alias = "psql")]
+    Sql,
 }
 
 #[derive(Subcommand, Debug)]
@@ -206,6 +225,97 @@ fn spawn_stdin_forwarder(mut child_stdin: ChildStdin) {
 fn strip_ansi_codes(s: &str) -> String {
     let re = regex::Regex::new(r"\x1b\[[0-9;]*[mK]").unwrap();
     re.replace_all(s, "").to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMode { Bash, Psql }
+
+impl EditorMode {
+    fn label(self) -> &'static str { match self { Self::Bash => "Bash", Self::Psql => "PSQL" } }
+}
+
+#[derive(Debug)]
+struct EditorSubmission {
+    mode: EditorMode,
+    script: String,
+    pg_user: String,
+    pg_database: String,
+}
+
+// Only the PostgreSQL role and database name are persisted; authentication
+// remains the responsibility of libpq (~/.pgpass, peer auth, environment).
+fn psql_connection_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("wcc").join("psql_connection.json"))
+}
+
+fn load_psql_connection(default_user: &str, default_database: &str) -> (String, String) {
+    let Some(path) = psql_connection_path() else {
+        return (default_user.to_owned(), default_database.to_owned());
+    };
+    let Ok(data) = fs::read_to_string(path) else {
+        return (default_user.to_owned(), default_database.to_owned());
+    };
+    parse_psql_connection(&data, default_user, default_database)
+}
+
+fn parse_psql_connection(data: &str, default_user: &str, default_database: &str) -> (String, String) {
+    let parsed = serde_json::from_str::<serde_json::Value>(data).ok();
+    let field = |key: &str, fallback: &str| {
+        parsed.as_ref()
+            .and_then(|value| value.get(key))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    (field("user", default_user), field("database", default_database))
+}
+
+fn save_psql_connection(user: &str, database: &str) -> Result<()> {
+    if user.trim().is_empty() || database.trim().is_empty() {
+        return Ok(()); // Never replace a valid saved connection with incomplete input.
+    }
+    let Some(path) = psql_connection_path() else { return Ok(()); };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_vec_pretty(&serde_json::json!({
+        "user": user,
+        "database": database,
+    }))?;
+    // Write via a temporary file in the same directory to avoid partial JSON.
+    let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp_path)?;
+        file.write_all(&data)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temp_path, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() { let _ = fs::remove_file(&temp_path); }
+    write_result
+}
+
+fn sql_history_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("wcc").join("sql_history"))
+}
+
+fn append_sql_history_entry(sql: &str) {
+    if let Some(path) = sql_history_path() {
+        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", serde_json::to_string(sql).unwrap_or_default());
+        }
+    }
+}
+
+fn read_sql_history() -> Vec<String> {
+    sql_history_path().and_then(|path| fs::read_to_string(path).ok())
+        .map(|content| content.lines().filter_map(|line| {
+            let entry = serde_json::from_str::<String>(line).unwrap_or_else(|_| line.to_string());
+            (!entry.trim().is_empty()).then_some(entry)
+        }).collect()).unwrap_or_default()
 }
 
 fn wcc_history_path() -> Option<PathBuf> {
@@ -439,6 +549,79 @@ fn show_config() -> Result<()> {
     println!("  Config file: \x1b[90m~/.config/wcc/config.toml\x1b[0m");
 
     Ok(())
+}
+
+fn run_psql_command(sql: &str, user: &str, database: &str, output: bool) -> Result<()> {
+    use chrono::Local;
+    anyhow::ensure!(!user.trim().is_empty(), "PostgreSQL user cannot be empty");
+    anyhow::ensure!(!database.trim().is_empty(), "PostgreSQL database cannot be empty");
+    append_sql_history_entry(sql);
+    // Pass connection fields as arguments, never interpolate them into a shell.
+    // -X ignores ~/.psqlrc; ON_ERROR_STOP makes SQL errors return a nonzero exit code.
+    // -w prevents a hidden password prompt from hanging with stdin reserved for SQL.
+    let display = format!("psql -X -w -v ON_ERROR_STOP=1 -U {} -d {} -f -\n{}", user, database, sql);
+    if !output { eprintln!("\x1b[36m🔧 Running PSQL: user={} database={}\x1b[0m", user, database); }
+    let mut child = Command::new("psql")
+        .args(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-f", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().context("Failed to spawn psql (is PostgreSQL client installed?)")?;
+    {
+        let mut stdin = child.stdin.take().context("missing psql stdin")?;
+        stdin.write_all(sql.as_bytes())?;
+    }
+    let stdout = child.stdout.take().context("missing psql stdout")?;
+    let stderr = child.stderr.take().context("missing psql stderr")?;
+    let (tx, rx) = mpsc::channel();
+    spawn_reader(stdout, tx.clone(), false);
+    spawn_reader(stderr, tx, true);
+    let mut out = StreamTail::new();
+    let mut err = StreamTail::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Stdout(data) => { out.push(&data); if !output { print!("{data}"); io::stdout().flush()?; } }
+            Msg::Stderr(data) => { err.push(&data); if !output { eprint!("{data}"); io::stderr().flush()?; } }
+        }
+    }
+    let status = child.wait()?;
+    emit_output(&[display], &out.content, &err.content, status.code(), output)?;
+    if !status.success() {
+        if !output { eprintln!("\n✗ PSQL failed with exit code: {} # {}", status.code().unwrap_or(1), Local::now().format("%H:%M:%S %d.%m.%Y")); }
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    if !output { eprintln!("\n✓ PSQL completed; copied SQL output to clipboard"); }
+    Ok(())
+}
+
+fn sql_highlight_line(input: &str, enabled: bool) -> Line<'static> {
+    if !enabled { return Line::raw(input.to_string()); }
+    let keywords = ["SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "AS", "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "RETURNING", "CREATE", "TABLE", "ALTER", "DROP", "WITH", "RECURSIVE", "DISTINCT", "AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "ILIKE", "HAVING", "UNION", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END", "COUNT", "SUM", "AVG", "MIN", "MAX", "TRUE", "FALSE"];
+    let mut spans = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if i+1 < chars.len() && chars[i] == '-' && chars[i+1] == '-' {
+            spans.push(Span::styled(chars[i..].iter().collect::<String>(), Style::default().fg(Color::DarkGray)));
+            break;
+        }
+        if chars[i] == '\'' {
+            let start = i; i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' { i += 1; if i < chars.len() && chars[i] == '\'' { i += 1; } else { break; } }
+                else { i += 1; }
+            }
+            spans.push(Span::styled(chars[start..i].iter().collect::<String>(), Style::default().fg(Color::Green)));
+        } else if chars[i].is_alphanumeric() || chars[i] == '_' {
+            let start = i; i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') { i += 1; }
+            let word: String = chars[start..i].iter().collect();
+            let color = if keywords.contains(&word.to_uppercase().as_str()) { Color::Magenta }
+                else if word.chars().all(|c| c.is_ascii_digit()) { Color::Yellow } else { Color::Reset };
+            spans.push(Span::styled(word, Style::default().fg(color)));
+        } else {
+            spans.push(Span::raw(chars[i].to_string())); i += 1;
+        }
+    }
+    Line::from(spans)
 }
 
 fn run_shell_command(command: &str, output: bool) -> Result<()> {
@@ -1043,13 +1226,14 @@ fn bash_highlight_line(text: &str, enabled: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
+fn prompt_multiline_command(output: bool) -> Result<Option<EditorSubmission>> {
     if !io::stdin().is_terminal() || (!output && !io::stdout().is_terminal()) {
         anyhow::bail!("interactive wcc requires a terminal; use wcc 'script' or pipe a script into wcc -");
     }
 
     let config = load_unified_config()?;
     let run_key = parse_editor_key(&config.wcc.editor_run_key)?;
+    let mode_key = parse_editor_key(&config.wcc.editor_mode_key)?;
     let run_alt_key = parse_editor_key(&config.wcc.editor_run_alt_key)?;
     let history_prev_key = parse_editor_key(&config.wcc.editor_history_prev_key)?;
     let history_next_key = parse_editor_key(&config.wcc.editor_history_next_key)?;
@@ -1060,10 +1244,20 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
     let word_right_key = parse_editor_key(&config.wcc.editor_word_right_key)?;
     let delete_word_backward_key = parse_editor_key(&config.wcc.editor_delete_word_backward_key)?;
     let delete_word_forward_key = parse_editor_key(&config.wcc.editor_delete_word_forward_key)?;
-    let history = read_shell_history_merged().unwrap_or_else(|err| {
+    let bash_history = read_shell_history_merged().unwrap_or_else(|err| {
         eprintln!("wcc: unable to read shell history: {err:#}");
         newest_first(read_wcc_history())
     });
+    let sql_history = newest_first(read_sql_history());
+    let mut mode = EditorMode::Bash;
+    let mut bash_draft = String::new();
+    let mut sql_draft = String::new();
+    let (mut pg_user, mut pg_database) = load_psql_connection(
+        &config.wcc.editor_psql_user,
+        &config.wcc.editor_psql_database,
+    );
+    // 0=body, 1=pg user, 2=pg database
+    let mut focus: usize = 0;
     let mut editor = CommandEditor::new("");
     let mut history_index: Option<usize> = None;
     let mut draft = String::new();
@@ -1088,15 +1282,20 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
             let area = frame.size();
             let layout = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(3), Constraint::Length(2)])
+                .constraints([Constraint::Length(if mode == EditorMode::Psql { 4 } else { 2 }), Constraint::Min(3), Constraint::Length(2)])
                 .split(area);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("wcc ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    Span::raw("multiline shell command (bash, pipefail enabled)"),
+                    Span::raw(format!("{} | {}: switch Bash/PSQL{}", mode.label(), config.wcc.editor_mode_key, if mode == EditorMode::Bash { " | pipefail enabled" } else { "" })),
                 ])),
                 layout[0],
             );
+            if mode == EditorMode::Psql {
+                let selected = |index: usize| if focus == index { "▶" } else { " " };
+                frame.render_widget(Paragraph::new(format!("{} User: {}     {} Database: {}     Tab: next field", selected(1), pg_user, selected(2), pg_database)),
+                    ratatui::layout::Rect { x: layout[0].x, y: layout[0].y + 2, width: layout[0].width, height: 1 });
+            }
             let visible_height = layout[1].height.saturating_sub(2).max(1) as usize;
             if editor.row < editor.scroll {
                 editor.scroll = editor.row;
@@ -1108,42 +1307,87 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
                 .take(visible_height)
                 .map(|(i, text)| {
                     let mut spans = vec![Span::styled(format!("{:>3}  ", i + 1), Style::default().fg(Color::DarkGray))];
-                    spans.extend(bash_highlight_line(text, config.wcc.editor_syntax_highlighting).spans);
+                    spans.extend(if mode == EditorMode::Bash {
+                        bash_highlight_line(text, config.wcc.editor_syntax_highlighting).spans
+                    } else { sql_highlight_line(text, config.wcc.editor_syntax_highlighting).spans });
                     Line::from(spans)
                 })
                 .collect();
             frame.render_widget(
-                Paragraph::new(lines).block(Block::default().title(" Script ").borders(Borders::ALL)),
+                Paragraph::new(lines).block(Block::default().title(if mode == EditorMode::Bash { " Bash " } else { " SQL " }).borders(Borders::ALL)),
                 layout[1],
             );
             let x = layout[1].x + 1 + 5 + editor.lines[editor.row].chars().take(editor.col)
                 .map(|ch| if ch == '\t' { 1 } else { unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) })
                 .sum::<usize>() as u16;
             let y = layout[1].y + 1 + (editor.row - editor.scroll) as u16;
-            frame.set_cursor(x.min(layout[1].right().saturating_sub(2)), y);
+            if focus == 0 || mode == EditorMode::Bash {
+                frame.set_cursor(x.min(layout[1].right().saturating_sub(2)), y);
+            } else {
+                let prefix = if focus == 1 { "▶ User: " } else { "  User: " };
+                let pg_col = if focus == 1 { prefix.len() + pg_user.chars().count() } else {
+                    format!("{} User: {}     ▶ Database: {}", " ", pg_user, pg_database).chars().count()
+                };
+                frame.set_cursor((layout[0].x + pg_col as u16).min(layout[0].right().saturating_sub(1)), layout[0].y + 2);
+            }
             frame.render_widget(
                 Paragraph::new(format!("Enter: newline  {} / {}: run  {} / {}: history ({})  Esc: cancel{}",
                     config.wcc.editor_run_key, config.wcc.editor_run_alt_key,
                     config.wcc.editor_history_prev_key, config.wcc.editor_history_next_key,
-                    history.len(),
+                    if mode == EditorMode::Bash { bash_history.len() } else { sql_history.len() },
                     if editor_message.is_empty() { String::new() } else { format!("  |  {editor_message}") })),
                 layout[2],
             );
         })?;
 
         match event::read()? {
-            Event::Paste(text) => { editor.edit(|ed| ed.insert(&text)); history_index = None; editor_message.clear(); }
+            Event::Paste(text) => {
+                if mode == EditorMode::Psql && focus != 0 {
+                    let field = if focus == 1 { &mut pg_user } else { &mut pg_database };
+                    field.push_str(&text.replace('\n', "").replace('\r', ""));
+                } else { editor.edit(|ed| ed.insert(&text)); history_index = None; }
+                editor_message.clear();
+            }
             Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if editor_key_matches(&mode_key, &key) {
+                    if mode == EditorMode::Bash {
+                        bash_draft = editor.content(); mode = EditorMode::Psql;
+                        editor = CommandEditor::new(&sql_draft);
+                    } else {
+                        sql_draft = editor.content(); mode = EditorMode::Bash;
+                        editor = CommandEditor::new(&bash_draft);
+                    }
+                    focus = 0; history_index = None; draft.clear(); editor_message.clear();
+                    continue;
+                }
+                if mode == EditorMode::Psql && key.code == KeyCode::Tab && !ctrl && !alt {
+                    focus = (focus + 1) % 3; editor_message.clear(); continue;
+                }
+                if mode == EditorMode::Psql && focus != 0 && !ctrl && !alt {
+                    let field = if focus == 1 { &mut pg_user } else { &mut pg_database };
+                    match key.code {
+                        KeyCode::Char(ch) => { field.push(ch); continue; }
+                        KeyCode::Backspace => { field.pop(); continue; }
+                        _ => {}
+                    }
+                }
                 if editor_key_matches(&run_key, &key) || editor_key_matches(&run_alt_key, &key) {
                     if editor.content().trim().is_empty() {
                         editor_message = "Nothing to run; enter a command or recall history".into();
                         continue;
                     }
+                    if mode == EditorMode::Psql && (pg_user.trim().is_empty() || pg_database.trim().is_empty()) {
+                        editor_message = "PostgreSQL user and database are required".into(); continue;
+                    }
                     break;
                 }
-                if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && ctrl) { return Ok(None); }
+                if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && ctrl) {
+                    save_psql_connection(&pg_user, &pg_database)
+                        .context("unable to save last PSQL user/database")?;
+                    return Ok(None);
+                }
                 // Redo before undo so distinct modifiers take precedence.
                 if editor_key_matches(&redo_key, &key) || editor_key_matches(&redo_alt_key, &key) {
                     editor_message = if editor.redo() { "Redo" } else { "Nothing to redo" }.into();
@@ -1162,6 +1406,7 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
                 } else if editor_key_matches(&history_prev_key, &key) {
                         if history_index.is_none() { draft = editor.content(); }
                         let index = history_index.map_or(0, |i| i.saturating_add(1));
+                        let history = if mode == EditorMode::Bash { &bash_history } else { &sql_history };
                         if let Some(command) = history.get(index) {
                             history_index = Some(index);
                             editor = CommandEditor::new(command);
@@ -1172,6 +1417,7 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
                             editor_message = "Oldest history entry reached".into();
                         }
                 } else if editor_key_matches(&history_next_key, &key) {
+                        let history = if mode == EditorMode::Bash { &bash_history } else { &sql_history };
                         match history_index {
                             Some(0) => { editor = CommandEditor::new(&draft); history_index = None; editor_message.clear(); }
                             Some(i) => {
@@ -1210,12 +1456,49 @@ fn prompt_multiline_command(output: bool) -> Result<Option<String>> {
             _ => {}
         }
     }
+    save_psql_connection(&pg_user, &pg_database)
+        .context("unable to save last PSQL user/database")?;
     let script = editor.content();
-    Ok((!script.trim().is_empty()).then_some(script))
+    Ok((!script.trim().is_empty()).then_some(EditorSubmission { mode, script, pg_user, pg_database }))
+}
+
+// Runs source supplied by a pipe, redirected file, or explicit argument.
+// This also shares the SQL connection state with the interactive editor.
+fn run_typed_source(source: &str, kind: SourceType, user: Option<&str>, database: Option<&str>, output: bool) -> Result<()> {
+    anyhow::ensure!(!source.trim().is_empty(), "no source code supplied");
+    match kind {
+        SourceType::Bash => {
+            anyhow::ensure!(user.is_none() && database.is_none(), "--user/--database require --type sql");
+            run_shell_command(source, output)
+        }
+        SourceType::Sql => {
+            let config = load_unified_config()?;
+            let (last_user, last_database) = load_psql_connection(
+                &config.wcc.editor_psql_user, &config.wcc.editor_psql_database,
+            );
+            let user = user.unwrap_or(&last_user);
+            let database = database.unwrap_or(&last_database);
+            anyhow::ensure!(!user.trim().is_empty(), "PostgreSQL user cannot be empty");
+            anyhow::ensure!(!database.trim().is_empty(), "PostgreSQL database cannot be empty");
+            // Persist connection metadata before execution: even failed SQL queries
+            // should not discard an explicitly chosen role or database.
+            if user != last_user || database != last_database {
+                save_psql_connection(user, database)?;
+            }
+            run_psql_command(source, user, database, output)
+        }
+    }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if cli.source_type.is_some() && cli.command.is_some() {
+        anyhow::bail!("--type cannot be combined with build/run/config subcommands");
+    }
+    if cli.source_type != Some(SourceType::Sql) && (cli.pg_user.is_some() || cli.pg_database.is_some()) {
+        anyhow::bail!("--user and --database require --type sql");
+    }
 
     match cli.command {
         Some(Mode::Build {
@@ -1266,13 +1549,28 @@ fn main() -> Result<()> {
             }
         }
         None => {
-            if cli.cmd.is_empty() {
+            if let Some(kind) = cli.source_type {
+                let script = if cli.cmd.is_empty() || (cli.cmd.len() == 1 && cli.cmd[0] == "-") {
+                    // Do not open the editor for an explicit source type. Avoid
+                    // silently reading an interactive terminal indefinitely.
+                    anyhow::ensure!(!io::stdin().is_terminal(), "--type requires piped stdin, a redirected file, or inline source");
+                    let mut script = String::new();
+                    io::stdin().read_to_string(&mut script)?;
+                    script
+                } else {
+                    cli.cmd.join(" ")
+                };
+                run_typed_source(&script, kind, cli.pg_user.as_deref(), cli.pg_database.as_deref(), cli.output)?;
+            } else if cli.cmd.is_empty() {
                 if !io::stdin().is_terminal() {
                     let mut script = String::new();
                     io::stdin().read_to_string(&mut script)?;
                     if !script.trim().is_empty() { run_shell_command(&script, cli.output)?; }
-                } else if let Some(command_str) = prompt_multiline_command(cli.output)? {
-                    run_shell_command(&command_str, cli.output)?;
+                } else if let Some(submission) = prompt_multiline_command(cli.output)? {
+                    match submission.mode {
+                        EditorMode::Bash => run_shell_command(&submission.script, cli.output)?,
+                        EditorMode::Psql => run_psql_command(&submission.script, &submission.pg_user, &submission.pg_database, cli.output)?,
+                    }
                 }
             } else if cli.cmd.len() == 1 && cli.cmd[0] == "-" {
                 let mut script = String::new();
@@ -1388,5 +1686,77 @@ mod output_mode_tests {
         assert!(Cli::try_parse_from(["wcc", "-o", "echo hello"]).unwrap().output);
         assert!(Cli::try_parse_from(["wcc", "-o", "build"]).unwrap().output);
         assert!(Cli::try_parse_from(["wcc", "run", "-o"]).unwrap().output);
+    }
+}
+
+#[cfg(test)]
+mod psql_editor_tests {
+    use super::*;
+
+    #[test]
+    fn psql_config_defaults_and_mode_key() {
+        let config = wcc::config::WccConfig::default();
+        assert_eq!(config.editor_psql_user, "postgres");
+        assert_eq!(config.editor_psql_database, "postgres");
+        assert_eq!(parse_editor_key(&config.editor_mode_key).unwrap().unwrap().code, KeyCode::F(2));
+    }
+
+    #[test]
+    fn psql_config_can_override_connection_fields() {
+        let config: wcc::config::WccConfig = toml::from_str(r#"
+            default_cargo_mode = "debug"
+            time_format = "%H:%M:%S"
+            editor_mode_key = "F3"
+            editor_psql_user = "custom_user"
+            editor_psql_database = "custom_db"
+        "#).unwrap();
+        assert_eq!(config.editor_psql_user, "custom_user");
+        assert_eq!(config.editor_psql_database, "custom_db");
+        assert_eq!(config.editor_mode_key, "F3");
+    }
+
+    #[test]
+    fn psql_connection_restores_saved_values() {
+        let (user, database) = parse_psql_connection(
+            r#"{"user":"analyst","database":"analytics"}"#,
+            "postgres", "postgres",
+        );
+        assert_eq!((user.as_str(), database.as_str()), ("analyst", "analytics"));
+    }
+
+    #[test]
+    fn psql_connection_falls_back_when_invalid_or_incomplete() {
+        assert_eq!(parse_psql_connection("not json", "postgres", "default_db"),
+            ("postgres".to_owned(), "default_db".to_owned()));
+        assert_eq!(parse_psql_connection(r#"{"user":"", "database":"test"}"#,
+            "postgres", "default_db"), ("postgres".to_owned(), "test".to_owned()));
+    }
+
+    #[test]
+    fn sql_highlighter_preserves_text() {
+        let sql = "SELECT 'a''b', count(*) FROM some_table -- note";
+        let line = sql_highlight_line(sql, true);
+        assert_eq!(line.spans.iter().map(|span| span.content.as_ref()).collect::<String>(), sql);
+    }
+}
+
+#[cfg(test)]
+mod typed_stdin_tests {
+    use super::*;
+
+    #[test]
+    fn typed_source_flags_parse() {
+        let cli = Cli::try_parse_from(["wcc", "--type", "sql", "-o", "-U", "postgres", "-d", "db"]).unwrap();
+        assert_eq!(cli.source_type, Some(SourceType::Sql));
+        assert_eq!(cli.pg_user.as_deref(), Some("postgres"));
+        assert_eq!(cli.pg_database.as_deref(), Some("db"));
+        assert!(cli.output);
+        assert_eq!(Cli::try_parse_from(["wcc", "-t", "bash", "-o"]).unwrap().source_type, Some(SourceType::Bash));
+        assert_eq!(Cli::try_parse_from(["wcc", "-t", "psql"]).unwrap().source_type, Some(SourceType::Sql));
+    }
+
+    #[test]
+    fn blank_source_rejected() {
+        assert!(run_typed_source("  \n  ", SourceType::Bash, None, None, true).is_err());
     }
 }

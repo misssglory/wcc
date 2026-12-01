@@ -55,6 +55,12 @@ pub struct WccConfig {
     pub editor_syntax_highlighting: bool,
     #[serde(default)]
     pub editor_zellij_lock: bool,
+    #[serde(default = "default_editor_mode_key")]
+    pub editor_mode_key: String,
+    #[serde(default = "default_editor_psql_user")]
+    pub editor_psql_user: String,
+    #[serde(default = "default_editor_psql_database")]
+    pub editor_psql_database: String,
 }
 
 impl Default for WccConfig {
@@ -75,10 +81,16 @@ impl Default for WccConfig {
             editor_delete_word_forward_key: default_editor_delete_word_forward_key(),
             editor_syntax_highlighting: true,
             editor_zellij_lock: false,
+            editor_mode_key: default_editor_mode_key(),
+            editor_psql_user: default_editor_psql_user(),
+            editor_psql_database: default_editor_psql_database(),
         }
     }
 }
 
+pub fn default_editor_mode_key() -> String { "F2".into() }
+pub fn default_editor_psql_user() -> String { "postgres".into() }
+pub fn default_editor_psql_database() -> String { "postgres".into() }
 pub fn default_editor_run_key() -> String { "Ctrl+S".into() }
 pub fn default_editor_run_alt_key() -> String { "F5".into() }
 pub fn default_editor_history_prev_key() -> String { "Alt+Up".into() }
@@ -363,6 +375,9 @@ impl Default for UnifiedConfig {
             editor_delete_word_forward_key: default_editor_delete_word_forward_key(),
             editor_syntax_highlighting: true,
             editor_zellij_lock: false,
+            editor_mode_key: default_editor_mode_key(),
+            editor_psql_user: default_editor_psql_user(),
+            editor_psql_database: default_editor_psql_database(),
             },
             wcn: WcnConfig {
                 show_time_in_header: true,
@@ -481,6 +496,9 @@ pub fn show_config() -> Result<()> {
     println!("    editor_delete_word_forward_key: {}", config.wcc.editor_delete_word_forward_key);
     println!("    editor_syntax_highlighting: {}", config.wcc.editor_syntax_highlighting);
     println!("    editor_zellij_lock: {}", config.wcc.editor_zellij_lock);
+    println!("    editor_mode_key: {}", config.wcc.editor_mode_key);
+    println!("    editor_psql_user: {}", config.wcc.editor_psql_user);
+    println!("    editor_psql_database: {}", config.wcc.editor_psql_database);
     println!("  [wcn]");
     println!("    show_time_in_header: {}", config.wcn.show_time_in_header);
     println!("    use_file_modification_time: {}", config.wcn.use_file_modification_time);

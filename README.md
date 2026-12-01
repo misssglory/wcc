@@ -509,3 +509,71 @@ so compatible terminals/Zellij can distinguish `Ctrl+Shift+Z` from `Ctrl+Z`.
 If the terminal still emits identical events, the application cannot distinguish
 them. Use `Alt+U` to redo (configured via `editor_redo_alt_key`), or override
 `editor_redo_key = "Alt+U"` and `editor_redo_alt_key = "none"`.
+
+## Interactive Bash / PostgreSQL SQL editor
+
+Run `wcc` without arguments. The interactive editor starts in **Bash** mode.
+Press **F2** to switch between Bash and **PSQL** (the shortcut can be changed).
+In PSQL mode, **Tab** cycles between the SQL editor, **User**, and **Database** fields;
+enter PostgreSQL queries in the SQL panel and use your existing editor run key
+(default `Ctrl+S`, alternate `F5`; `F6` if configured) to execute.
+
+PSQL mode runs the equivalent of:
+
+```bash
+psql -X -w -v ON_ERROR_STOP=1 -U postgres -d postgres -f -
+```
+
+SQL is supplied to `psql` on stdin (not interpolated into shell command text).
+Captured SQL results go into the usual `[stdout]`, `[stderr]`, `[exit code]`
+clipboard payload; `wcc -o` prints that payload instead. PostgreSQL errors
+produce a nonzero exit code. Bash history and SQL history are kept separately;
+the SQL history is stored at `~/.config/wcc/sql_history`.
+
+Add the following to the **existing** `[wcc]` section in
+`~/.config/wcc/config.toml` to override connection defaults or the mode key:
+
+```toml
+editor_mode_key = "F2"
+editor_psql_user = "postgres"
+editor_psql_database = "postgres"
+```
+
+The `psql` client must be in PATH and access to PostgreSQL must already be
+configured (for example via local peer/trust authentication, `.pgpass`, or
+`PGPASSWORD`). The `-w` flag prevents an inaccessible password prompt from
+hanging the editor; on missing credentials the error appears under `[stderr]`.
+
+The existing Bash-only command-line and stdin modes are unchanged.
+
+### Remembering the last PSQL connection
+
+In the interactive editor, the last nonempty PostgreSQL **user** and **database** are
+remembered across launches (including when you cancel with Ctrl+C / Esc).
+They are saved in `$XDG_CONFIG_HOME/wcc/psql_connection.json` (normally
+`~/.config/wcc/psql_connection.json`). The saved values take precedence over
+`editor_psql_user` and `editor_psql_database` in `[wcc]`; those settings remain
+initial defaults if no saved selection is available. To reset the selection,
+delete `psql_connection.json`. Passwords are **never** saved by wcc; use
+standard PostgreSQL authentication such as `.pgpass`.
+
+
+## Execute Bash or SQL piped into `wcc`
+
+Use `-t` / `--type` to specify which interpreter receives stdin:
+
+```bash
+printf 'echo hello\nprintf "second line\n"\n' | wcc -t bash
+cat script.sh | wcc --type bash -o > result.txt
+printf 'SELECT current_database();\n' | wcc -t sql
+cat query.sql | wcc -t sql -o > result.txt
+```
+
+`-t sql` (alias `-t psql`) runs the supplied SQL using `psql -X -w -v ON_ERROR_STOP=1 -U <user> -d <database> -f -`. It uses the last user/database selected in the interactive editor from `~/.config/wcc/psql_connection.json`, falling back to `[wcc] editor_psql_user` and `editor_psql_database`. To override and remember a new connection:
+
+```bash
+cat query.sql | wcc -t sql -U postgres -d token_cache
+cat query.sql | wcc -t sql -o              # reuses saved values
+```
+
+Password authentication is handled by libpq (such as `~/.pgpass`), not stored by `wcc`. `-o` writes the full ANSI-stripped clipboard-format payload to stdout instead of touching the clipboard; command output/status chatter is suppressed on stdout. Without `-o`, the usual clipboard mode is used. SQL errors are reflected in the exit status. For a literal inline source, use `wcc -t bash 'echo hello'` or `wcc -t sql 'SELECT 1;'`. An explicit `-t` without inline text requires piped/redirected stdin; without `-t`, existing interactive/editor behavior is unchanged.
