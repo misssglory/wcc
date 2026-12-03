@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -123,6 +123,7 @@ fn main() -> Result<()> {
     );
 
     write_archive(&output_path, &entries)?;
+    print_included_sizes(&entries)?;
 
     let file_count = entries.iter().filter(|entry| !entry.is_dir).count();
     let dir_count = entries.iter().filter(|entry| entry.is_dir).count();
@@ -155,9 +156,86 @@ fn format_human_size(bytes: u64) -> String {
     format!("{value:.2} {}", UNITS[unit])
 }
 
+
+#[derive(Debug, PartialEq, Eq)]
+struct SizeRow {
+    path: String,
+    bytes: u64,
+    is_dir: bool,
+}
+
+/// The reported sizes are uncompressed source bytes. Folder totals sum included
+/// descendant files only (ignores are already excluded from `entries`).
+fn included_size_rows(entries: &[ArchiveEntry]) -> Result<Vec<SizeRow>> {
+    let mut folder_sizes: HashMap<String, u64> = HashMap::new();
+    let mut rows = Vec::with_capacity(entries.len());
+
+    for entry in entries.iter().filter(|entry| entry.is_dir) {
+        folder_sizes.entry(entry.archive_path.clone()).or_insert(0);
+    }
+
+    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+        let bytes = fs::metadata(&entry.source)
+            .with_context(|| format!("reading size of {}", entry.source.display()))?
+            .len();
+        rows.push(SizeRow {
+            path: entry.archive_path.clone(),
+            bytes,
+            is_dir: false,
+        });
+        let mut ancestor = Path::new(&entry.archive_path).parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let key = normalize_path(dir);
+            if let Some(total) = folder_sizes.get_mut(&key) {
+                *total = total.saturating_add(bytes);
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    rows.extend(folder_sizes.into_iter().map(|(path, bytes)| SizeRow {
+        path,
+        bytes,
+        is_dir: true,
+    }));
+    rows.sort_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.path.cmp(&b.path)));
+    Ok(rows)
+}
+
+/// Scale to the largest entry; positive sizes always get at least one block.
+fn histogram_bar(bytes: u64, max_bytes: u64, width: usize) -> String {
+    if bytes == 0 || max_bytes == 0 || width == 0 {
+        return String::new();
+    }
+    let blocks = ((bytes as u128 * width as u128 + max_bytes as u128 - 1)
+        / max_bytes as u128).max(1).min(width as u128) as usize;
+    "█".repeat(blocks)
+}
+
+fn print_included_sizes(entries: &[ArchiveEntry]) -> Result<()> {
+    let rows = included_size_rows(entries)?;
+    let max_bytes = rows.last().map(|row| row.bytes).unwrap_or(0);
+    let size_width = rows.iter()
+        .map(|row| format_human_size(row.bytes).len())
+        .max().unwrap_or(0);
+
+    println!("\n\x1b[1;36mIncluded entries by uncompressed size (ascending)\x1b[0m");
+    println!("  \x1b[90mBars relative to largest file/folder; folders include descendant files\x1b[0m");
+    for row in rows {
+        let kind = if row.is_dir { "📁" } else { "📄" };
+        let size = format_human_size(row.bytes);
+        let bar = histogram_bar(row.bytes, max_bytes, 24);
+        println!("  {kind} {size:>size_width$}  \x1b[36m{bar:<24}\x1b[0m  {}", color_filename(&row.path));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod size_format_tests {
-    use super::format_human_size;
+    use super::{format_human_size, histogram_bar};
 
     #[test]
     fn displays_human_readable_archive_sizes() {
@@ -166,6 +244,15 @@ mod size_format_tests {
         assert_eq!(format_human_size(1024), "1.00 KiB");
         assert_eq!(format_human_size(1_048_576), "1.00 MiB");
         assert_eq!(format_human_size(246_453_897), "235.04 MiB");
+    }
+
+    #[test]
+    fn histogram_scales_to_largest_and_handles_zero() {
+        assert_eq!(histogram_bar(0, 100, 8), "");
+        assert_eq!(histogram_bar(1, 100, 8), "█");
+        assert_eq!(histogram_bar(50, 100, 8), "████");
+        assert_eq!(histogram_bar(100, 100, 8), "████████");
+        assert_eq!(histogram_bar(1, 0, 8), "");
     }
 }
 
@@ -324,15 +411,12 @@ fn collect_entries(
                 .with_context(|| format!("making {} relative", source.display()))?;
 
             if matcher.matches(rel) {
-                print_skipped(source, entry.file_type().is_dir());
+                print_skipped(rel, entry.file_type().is_dir());
                 continue;
             }
 
             if entry.file_type().is_symlink() {
-                println!(
-                    "\x1b[90mskip symlink\x1b[0m {}",
-                    color_filename(&source.display().to_string())
-                );
+                print_skipped_kind(rel, "symlink");
                 continue;
             }
 
@@ -365,7 +449,7 @@ fn should_descend(entry: &DirEntry, root: &Path, matcher: &IgnoreMatcher) -> boo
 
     match entry.path().strip_prefix(root) {
         Ok(rel) if matcher.matches(rel) => {
-            print_skipped(entry.path(), entry.file_type().is_dir());
+            print_skipped(rel, entry.file_type().is_dir());
             false
         }
         _ => true,
@@ -373,11 +457,35 @@ fn should_descend(entry: &DirEntry, root: &Path, matcher: &IgnoreMatcher) -> boo
 }
 
 fn print_skipped(path: &Path, is_dir: bool) {
-    let kind = if is_dir { "dir " } else { "file" };
-    println!(
-        "\x1b[90mskip {kind}\x1b[0m {}",
-        color_filename(&path.display().to_string())
-    );
+    print_skipped_kind(path, if is_dir { "dir " } else { "file" });
+}
+
+/// The supplied path is relative to the source root. Dim the *whole* line;
+/// color_filename() resets terminal colors and would brighten the path again.
+fn print_skipped_kind(relative_path: &Path, kind: &str) {
+    println!("{}", skipped_line(relative_path, kind));
+}
+
+fn skipped_line(relative_path: &Path, kind: &str) -> String {
+    format!("\x1b[2;90mskip {kind} {}\x1b[0m", normalize_path(relative_path))
+}
+
+#[cfg(test)]
+mod skipped_output_tests {
+    use super::skipped_line;
+    use std::path::Path;
+
+    #[test]
+    fn skipped_paths_are_relative_and_entire_line_is_dimmed() {
+        assert_eq!(
+            skipped_line(Path::new("target/release/wcc"), "file"),
+            "\x1b[2;90mskip file target/release/wcc\x1b[0m"
+        );
+        assert_eq!(
+            skipped_line(Path::new(".git"), "dir "),
+            "\x1b[2;90mskip dir  .git\x1b[0m"
+        );
+    }
 }
 
 fn write_archive(output_path: &Path, entries: &[ArchiveEntry]) -> Result<()> {
@@ -399,10 +507,6 @@ fn write_archive(output_path: &Path, entries: &[ArchiveEntry]) -> Result<()> {
             let directory_name = format!("{}/", entry.archive_path.trim_end_matches('/'));
             zip.add_directory(&directory_name, dir_options)
                 .with_context(|| format!("adding directory {directory_name}"))?;
-            println!(
-                "  \x1b[36m📁\x1b[0m {}",
-                color_filename(&entry.archive_path)
-            );
             continue;
         }
 
@@ -422,10 +526,6 @@ fn write_archive(output_path: &Path, entries: &[ArchiveEntry]) -> Result<()> {
                 .with_context(|| format!("writing {}", entry.archive_path))?;
         }
 
-        println!(
-            "  \x1b[32m📄\x1b[0m {}",
-            color_filename(&entry.archive_path)
-        );
     }
 
     let mut writer = zip.finish().context("finalizing zip archive")?;

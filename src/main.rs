@@ -42,6 +42,11 @@ struct Cli {
     #[arg(short = 'o', long = "output", global = true)]
     output: bool,
 
+    /// Forward stdout/stderr as they arrive. With -o, emit only the live streams;
+    /// without -o, also copy the final formatted report to the clipboard.
+    #[arg(long = "stream", global = true)]
+    stream: bool,
+
     /// Interpret piped stdin or the supplied source as Bash or PostgreSQL SQL.
     #[arg(short = 't', long = "type", value_enum, global = true)]
     source_type: Option<SourceType>,
@@ -154,6 +159,28 @@ fn emit_output(command: &[String], stdout: &str, stderr: &str, exit_code: Option
     set_clipboard_text(&payload)
 }
 
+// Raw live streams retain their original file descriptors. In -o --stream mode,
+// remove ANSI styling, as -o promises plain output. Do not append the final
+// formatted clipboard report to stdout: that would corrupt pipelines.
+fn forward_live(data: &str, is_stderr: bool, output: bool) -> Result<()> {
+    let rendered = if output { strip_ansi_codes(data) } else { data.to_string() };
+    if is_stderr {
+        let mut writer = io::stderr().lock();
+        writer.write_all(rendered.as_bytes())?;
+        writer.flush()?;
+    } else {
+        let mut writer = io::stdout().lock();
+        writer.write_all(rendered.as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn emit_selected_output(command: &[String], stdout: &str, stderr: &str, code: Option<i32>, output: bool, stream: bool) -> Result<()> {
+    if stream && output { return Ok(()); }
+    emit_output(command, stdout, stderr, code, output)
+}
+
 fn set_clipboard_text(payload: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -180,24 +207,52 @@ fn set_clipboard_text(payload: &str) -> Result<()> {
     Ok(())
 }
 
-fn spawn_reader<R: io::Read + Send + 'static>(reader: R, tx: Sender<Msg>, is_err: bool) {
+fn spawn_reader<R: io::Read + Send + 'static>(mut reader: R, tx: Sender<Msg>, is_err: bool) {
+    // Stream bytes as soon as the producer flushes, not only after a newline.
+    // Retain incomplete UTF-8 sequences between reads so chunk boundaries
+    // do not corrupt Unicode characters in captured output.
     thread::spawn(move || {
-        let mut br = BufReader::new(reader);
-        let mut buffer = String::new();
+        let mut buffer = [0u8; 4096];
+        let mut pending = Vec::<u8>::new();
+        let send = |text: String| {
+            if !text.is_empty() {
+                let _ = tx.send(if is_err { Msg::Stderr(text) } else { Msg::Stdout(text) });
+            }
+        };
         loop {
-            buffer.clear();
-            match br.read_line(&mut buffer) {
+            match reader.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(_) => {
-                    let _ = tx.send(if is_err {
-                        Msg::Stderr(buffer.clone())
-                    } else {
-                        Msg::Stdout(buffer.clone())
-                    });
+                Ok(n) => {
+                    pending.extend_from_slice(&buffer[..n]);
+                    loop {
+                        match std::str::from_utf8(&pending) {
+                            Ok(text) => {
+                                send(text.to_owned());
+                                pending.clear();
+                                break;
+                            }
+                            Err(e) => {
+                                let valid = e.valid_up_to();
+                                if valid > 0 {
+                                    send(String::from_utf8_lossy(&pending[..valid]).into_owned());
+                                    pending.drain(..valid);
+                                }
+                                if let Some(len) = e.error_len() {
+                                    send("�".to_owned());
+                                    pending.drain(..len);
+                                } else {
+                                    // Remaining bytes are a valid but incomplete UTF-8 prefix.
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        if !pending.is_empty() { send(String::from_utf8_lossy(&pending).into_owned()); }
     });
 }
 
@@ -250,7 +305,7 @@ fn signal_command_group(_pid: u32, _signal: i32) {}
 // interrupt the entire child process group, then drain BOTH pipes until EOF,
 // including output emitted by traps/shutdown handlers. An escalation prevents
 // a command that ignores SIGINT from hanging wcc forever.
-fn capture_interruptible_child(mut child: Child, output: bool) -> Result<(String, String, ExitStatus, bool)> {
+fn capture_interruptible_child(mut child: Child, output: bool, stream: bool) -> Result<(String, String, ExitStatus, bool)> {
     let interrupted = Arc::new(AtomicBool::new(false));
     let int_handler = flag::register(SIGINT, Arc::clone(&interrupted))?;
     let term_handler = flag::register(SIGTERM, Arc::clone(&interrupted))?;
@@ -290,11 +345,11 @@ fn capture_interruptible_child(mut child: Child, output: bool) -> Result<(String
             match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(Msg::Stdout(data)) => {
                     out.push_str(&data);
-                    if !output { print!("{data}"); io::stdout().flush()?; }
+                    if !output || stream { forward_live(&data, false, output)?; }
                 }
                 Ok(Msg::Stderr(data)) => {
                     err.push_str(&data);
-                    if !output { eprint!("{data}"); io::stderr().flush()?; }
+                    if !output || stream { forward_live(&data, true, output)?; }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => streams_closed = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -443,7 +498,7 @@ fn read_wcc_history() -> Vec<String> {
     Vec::new()
 }
 
-fn run_cargo_build(release: bool, debug: bool, args: Vec<String>, output: bool) -> Result<()> {
+fn run_cargo_build(release: bool, debug: bool, args: Vec<String>, output: bool, stream: bool) -> Result<()> {
     let config = load_unified_config()?;
 
     let is_release = if release {
@@ -463,7 +518,7 @@ fn run_cargo_build(release: bool, debug: bool, args: Vec<String>, output: bool) 
     let timestamp = chrono::Local::now().format("%H:%M:%S %d.%m.%Y");
     let command_str = format!("cargo {}", cargo_args.join(" "));
 
-    if !output { eprintln!("\x1b[36m📦 Running {}\x1b[0m # {}", command_str, timestamp); }
+    if !output && !stream { eprintln!("\x1b[36m📦 Running {}\x1b[0m # {}", command_str, timestamp); }
 
     let mut child = Command::new("cargo")
         .args(&cargo_args)
@@ -487,11 +542,11 @@ fn run_cargo_build(release: bool, debug: bool, args: Vec<String>, output: bool) 
         match msg {
             Msg::Stdout(s) => {
                 out.push(&s);
-                if !output { print!("{s}"); io::stdout().flush()?; }
+                if !output || stream { forward_live(&s, false, output)?; }
             }
             Msg::Stderr(s) => {
                 err.push(&s);
-                if !output { eprint!("{s}"); io::stderr().flush()?; }
+                if !output || stream { forward_live(&s, true, output)?; }
             }
         }
     }
@@ -501,19 +556,19 @@ fn run_cargo_build(release: bool, debug: bool, args: Vec<String>, output: bool) 
     let clean_stdout_str = strip_ansi_codes(&out.content);
     let clean_stderr_str = strip_ansi_codes(&err.content);
 
-    emit_output(&[command_str.clone()], &clean_stdout_str, &clean_stderr_str, status.code(), output)?;
+    emit_selected_output(&[command_str.clone()], &clean_stdout_str, &clean_stderr_str, status.code(), output, stream)?;
 
     if status.success() {
-        if !output { eprintln!("\n\x1b[1;32m✓ Build successful\x1b[0m"); }
+        if !output && !stream { eprintln!("\n\x1b[1;32m✓ Build successful\x1b[0m"); }
     } else {
-        if !output { eprintln!("\n\x1b[1;31m✗ Build failed\x1b[0m"); }
+        if !output && !stream { eprintln!("\n\x1b[1;31m✗ Build failed\x1b[0m"); }
         std::process::exit(status.code().unwrap_or(1));
     }
 
     Ok(())
 }
 
-fn run_cargo_run(release: bool, debug: bool, args: Vec<String>, output: bool) -> Result<()> {
+fn run_cargo_run(release: bool, debug: bool, args: Vec<String>, output: bool, stream: bool) -> Result<()> {
     let config = load_unified_config()?;
 
     let is_release = if release {
@@ -533,7 +588,7 @@ fn run_cargo_run(release: bool, debug: bool, args: Vec<String>, output: bool) ->
     let timestamp = chrono::Local::now().format("%H:%M:%S %d.%m.%Y");
     let command_str = format!("cargo {}", cargo_args.join(" "));
 
-    if !output { eprintln!("\x1b[36m🏃 Running {}\x1b[0m # {}", command_str, timestamp); }
+    if !output && !stream { eprintln!("\x1b[36m🏃 Running {}\x1b[0m # {}", command_str, timestamp); }
 
     let mut child = Command::new("cargo")
         .args(&cargo_args)
@@ -557,11 +612,11 @@ fn run_cargo_run(release: bool, debug: bool, args: Vec<String>, output: bool) ->
         match msg {
             Msg::Stdout(s) => {
                 out.push(&s);
-                if !output { print!("{s}"); io::stdout().flush()?; }
+                if !output || stream { forward_live(&s, false, output)?; }
             }
             Msg::Stderr(s) => {
                 err.push(&s);
-                if !output { eprint!("{s}"); io::stderr().flush()?; }
+                if !output || stream { forward_live(&s, true, output)?; }
             }
         }
     }
@@ -571,12 +626,12 @@ fn run_cargo_run(release: bool, debug: bool, args: Vec<String>, output: bool) ->
     let clean_stdout_str = strip_ansi_codes(&out.content);
     let clean_stderr_str = strip_ansi_codes(&err.content);
 
-    emit_output(&[command_str.clone()], &clean_stdout_str, &clean_stderr_str, status.code(), output)?;
+    emit_selected_output(&[command_str.clone()], &clean_stdout_str, &clean_stderr_str, status.code(), output, stream)?;
 
     if status.success() {
-        if !output { eprintln!("\n\x1b[1;32m✓ Run completed\x1b[0m"); }
+        if !output && !stream { eprintln!("\n\x1b[1;32m✓ Run completed\x1b[0m"); }
     } else {
-        if !output { eprintln!(
+        if !output && !stream { eprintln!(
             "\n\x1b[1;31m✗ Run failed with exit code: {:?}\x1b[0m",
             status.code()
         ); }
@@ -639,7 +694,7 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-fn run_psql_command(sql: &str, user: &str, database: &str, output: bool) -> Result<()> {
+fn run_psql_command(sql: &str, user: &str, database: &str, output: bool, stream: bool) -> Result<()> {
     use chrono::Local;
     anyhow::ensure!(!user.trim().is_empty(), "PostgreSQL user cannot be empty");
     anyhow::ensure!(!database.trim().is_empty(), "PostgreSQL database cannot be empty");
@@ -648,7 +703,7 @@ fn run_psql_command(sql: &str, user: &str, database: &str, output: bool) -> Resu
     // -X ignores ~/.psqlrc; ON_ERROR_STOP makes SQL errors return a nonzero exit code.
     // -w prevents a hidden password prompt from hanging with stdin reserved for SQL.
     let display = format!("psql -X -w -v ON_ERROR_STOP=1 -U {} -d {} -f -\n{}", user, database, sql);
-    if !output { eprintln!("\x1b[36m🔧 Running PSQL: user={} database={}\x1b[0m", user, database); }
+    if !output && !stream { eprintln!("\x1b[36m🔧 Running PSQL: user={} database={}\x1b[0m", user, database); }
     let mut command = Command::new("psql");
     command.args(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-f", "-"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -658,14 +713,14 @@ fn run_psql_command(sql: &str, user: &str, database: &str, output: bool) -> Resu
         let mut stdin = child.stdin.take().context("missing psql stdin")?;
         stdin.write_all(sql.as_bytes())?;
     }
-    let (out, err, status, interrupted) = capture_interruptible_child(child, output)?;
+    let (out, err, status, interrupted) = capture_interruptible_child(child, output, stream)?;
     let code = if interrupted { Some(130) } else { status.code() };
-    emit_output(&[display], &out, &err, code, output)?;
+    emit_selected_output(&[display], &out, &err, code, output, stream)?;
     if interrupted || !status.success() {
-        if !output { eprintln!("\n✗ PSQL failed with exit code: {} # {}", code.unwrap_or(1), Local::now().format("%H:%M:%S %d.%m.%Y")); }
+        if !output && !stream { eprintln!("\n✗ PSQL failed with exit code: {} # {}", code.unwrap_or(1), Local::now().format("%H:%M:%S %d.%m.%Y")); }
         std::process::exit(code.unwrap_or(1));
     }
-    if !output { eprintln!("\n✓ PSQL completed; copied SQL output to clipboard"); }
+    if !output && !stream { eprintln!("\n✓ PSQL completed; copied SQL output to clipboard"); }
     Ok(())
 }
 
@@ -701,13 +756,13 @@ fn sql_highlight_line(input: &str, enabled: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-fn run_shell_command(command: &str, output: bool) -> Result<()> {
+fn run_shell_command(command: &str, output: bool, stream: bool) -> Result<()> {
     use chrono::Local;
 
     append_wcc_history_entry(command);
 
     let timestamp = Local::now().format("%H:%M:%S %d.%m.%Y");
-    if !output { eprintln!("\x1b[36m🔧 Running: {}\x1b[0m # {}", command, timestamp); }
+    if !output && !stream { eprintln!("\x1b[36m🔧 Running: {}\x1b[0m # {}", command, timestamp); }
 
     // Bash + pipefail: a failure in any pipeline stage gives a nonzero status.
     // Fall back to POSIX sh if bash is not available.
@@ -724,18 +779,18 @@ fn run_shell_command(command: &str, output: bool) -> Result<()> {
     let child = process.spawn()
         .with_context(|| format!("Failed to run shell command: {}", command))?;
 
-    let (out, err, status, interrupted) = capture_interruptible_child(child, output)?;
+    let (out, err, status, interrupted) = capture_interruptible_child(child, output, stream)?;
     let timestamp_local = Local::now().format("%H:%M:%S %d.%m.%Y");
     let code = if interrupted { Some(130) } else { status.code() };
-    emit_output(&[command.to_string()], &out, &err, code, output)?;
+    emit_selected_output(&[command.to_string()], &out, &err, code, output, stream)?;
 
     if status.success() && !interrupted {
-        if !output { eprintln!(
+        if !output && !stream { eprintln!(
             "\n\x1b[1;32m✓ Command completed\x1b[0m # {}",
             timestamp_local
         ); }
     } else {
-        if !output { eprintln!(
+        if !output && !stream { eprintln!(
             "\n\x1b[1;31m✗ Command failed with exit code: {}\x1b[0m # {}",
             code.map(|code| code.to_string()).unwrap_or_else(|| "terminated by signal".into()),
             timestamp_local
@@ -743,99 +798,34 @@ fn run_shell_command(command: &str, output: bool) -> Result<()> {
         std::process::exit(code.unwrap_or(1));
     }
 
-    if !output { eprintln!("  Copied to clipboard!"); }
+    if !output && !stream { eprintln!("  Copied to clipboard!"); }
 
     Ok(())
 }
 
-fn run_watch_command(command: Vec<String>, output: bool) -> Result<()> {
+fn run_watch_command(command: Vec<String>, output: bool, stream: bool) -> Result<()> {
     anyhow::ensure!(!command.is_empty(), "usage: wcc -- cmd args");
-    let term = Arc::new(AtomicBool::new(false));
-    flag::register(SIGINT, Arc::clone(&term))?;
-    flag::register(SIGTERM, Arc::clone(&term))?;
-
-    let started = Instant::now();
-
     let cmd_str = command.join(" ");
     append_wcc_history_entry(&cmd_str);
 
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
+    let mut process = Command::new(&command[0]);
+    process.args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    isolate_command_group(&mut process);
+    let mut child = process.spawn()
         .with_context(|| format!("spawning {}", command[0]))?;
+    if let Some(stdin) = child.stdin.take() { spawn_stdin_forwarder(stdin); }
 
-    let stdout = child.stdout.take().context("missing child stdout")?;
-    let stderr = child.stderr.take().context("missing child stderr")?;
-    if let Some(stdin) = child.stdin.take() {
-        spawn_stdin_forwarder(stdin);
+    let (stdout, stderr, status, interrupted) = capture_interruptible_child(child, output, stream)?;
+    let code = if interrupted { Some(130) } else { status.code() };
+    emit_selected_output(&command, &stdout, &stderr, code, output, stream)?;
+    if !output && !stream {
+        eprintln!("\nCommand exited with code: {}", code.map_or_else(|| "terminated by signal".to_string(), |code| code.to_string()));
+        eprintln!("  Copied to clipboard!");
     }
-
-    let (tx, rx) = mpsc::channel();
-    spawn_reader(stdout, tx.clone(), false);
-    spawn_reader(stderr, tx, true);
-
-    let mut out = StreamTail::new();
-    let mut err = StreamTail::new();
-
-    loop {
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Msg::Stdout(s) => {
-                    out.push(&s);
-                    if !output { print!("{s}"); io::stdout().flush()?; }
-                }
-                Msg::Stderr(s) => {
-                    err.push(&s);
-                    if !output { eprint!("{s}"); io::stderr().flush()?; }
-                }
-            }
-        }
-        if term.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            break;
-        }
-        if child.try_wait()?.is_some() {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    Msg::Stdout(s) => {
-                        out.push(&s);
-                        if !output { print!("{s}"); io::stdout().flush()?; }
-                    }
-                    Msg::Stderr(s) => {
-                        err.push(&s);
-                        if !output { eprint!("{s}"); io::stderr().flush()?; }
-                    }
-                }
-            }
-            break;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-
-    let status = child.wait().ok();
-    let duration_ms = started.elapsed().as_millis();
-
-    emit_output(&command, &out.content, &err.content, status.as_ref().and_then(|s| s.code()), output)?;
-
-    use chrono::Local;
-    let timestamp_local = Local::now().format("%H:%M:%S %d.%m.%Y");
-    if !output {
-        eprintln!(
-            "\n\x1b[1;32m✓ Command completed\x1b[0m # {}",
-            timestamp_local
-        );
-        eprintln!("  Exit code: {:?}", status.as_ref().and_then(|s| s.code()));
-        eprintln!("  Duration: {:.2?}", Duration::from_millis(duration_ms as u64));
-    }
-    if !output { eprintln!("  Copied to clipboard!"); }
-    if output {
-        if let Some(code) = status.and_then(|s| s.code()) {
-            if code != 0 { std::process::exit(code); }
-        }
-    }
+    if interrupted || !status.success() { std::process::exit(code.unwrap_or(1)); }
     Ok(())
 }
 
@@ -1517,12 +1507,12 @@ fn prompt_multiline_command(output: bool) -> Result<Option<EditorSubmission>> {
 
 // Runs source supplied by a pipe, redirected file, or explicit argument.
 // This also shares the SQL connection state with the interactive editor.
-fn run_typed_source(source: &str, kind: SourceType, user: Option<&str>, database: Option<&str>, output: bool) -> Result<()> {
+fn run_typed_source(source: &str, kind: SourceType, user: Option<&str>, database: Option<&str>, output: bool, stream: bool) -> Result<()> {
     anyhow::ensure!(!source.trim().is_empty(), "no source code supplied");
     match kind {
         SourceType::Bash => {
             anyhow::ensure!(user.is_none() && database.is_none(), "--user/--database require --type sql");
-            run_shell_command(source, output)
+            run_shell_command(source, output, stream)
         }
         SourceType::Sql => {
             let config = load_unified_config()?;
@@ -1538,7 +1528,7 @@ fn run_typed_source(source: &str, kind: SourceType, user: Option<&str>, database
             if user != last_user || database != last_database {
                 save_psql_connection(user, database)?;
             }
-            run_psql_command(source, user, database, output)
+            run_psql_command(source, user, database, output, stream)
         }
     }
 }
@@ -1553,20 +1543,22 @@ fn main() -> Result<()> {
         anyhow::bail!("--user and --database require --type sql");
     }
 
+    if cli.stream && matches!(cli.command, Some(Mode::Config { .. })) { anyhow::bail!("--stream is not supported with config"); }
+
     match cli.command {
         Some(Mode::Build {
             release,
             debug,
             args,
         }) => {
-            run_cargo_build(release, debug, args, cli.output)?;
+            run_cargo_build(release, debug, args, cli.output, cli.stream)?;
         }
         Some(Mode::Run {
             release,
             debug,
             args,
         }) => {
-            run_cargo_run(release, debug, args, cli.output)?;
+            run_cargo_run(release, debug, args, cli.output, cli.stream)?;
         }
         Some(Mode::Config {
             set_cargo_mode,
@@ -1613,29 +1605,29 @@ fn main() -> Result<()> {
                 } else {
                     cli.cmd.join(" ")
                 };
-                run_typed_source(&script, kind, cli.pg_user.as_deref(), cli.pg_database.as_deref(), cli.output)?;
+                run_typed_source(&script, kind, cli.pg_user.as_deref(), cli.pg_database.as_deref(), cli.output, cli.stream)?;
             } else if cli.cmd.is_empty() {
                 if !io::stdin().is_terminal() {
                     let mut script = String::new();
                     io::stdin().read_to_string(&mut script)?;
-                    if !script.trim().is_empty() { run_shell_command(&script, cli.output)?; }
+                    if !script.trim().is_empty() { run_shell_command(&script, cli.output, cli.stream)?; }
                 } else if let Some(submission) = prompt_multiline_command(cli.output)? {
                     match submission.mode {
-                        EditorMode::Bash => run_shell_command(&submission.script, cli.output)?,
-                        EditorMode::Psql => run_psql_command(&submission.script, &submission.pg_user, &submission.pg_database, cli.output)?,
+                        EditorMode::Bash => run_shell_command(&submission.script, cli.output, cli.stream)?,
+                        EditorMode::Psql => run_psql_command(&submission.script, &submission.pg_user, &submission.pg_database, cli.output, cli.stream)?,
                     }
                 }
             } else if cli.cmd.len() == 1 && cli.cmd[0] == "-" {
                 let mut script = String::new();
                 io::stdin().read_to_string(&mut script)?;
                 anyhow::ensure!(!script.trim().is_empty(), "no script supplied on stdin");
-                run_shell_command(&script, cli.output)?;
+                run_shell_command(&script, cli.output, cli.stream)?;
             } else {
                 let command_str = cli.cmd.join(" ");
                 if is_shell_builtin_or_alias(&command_str) {
-                    run_shell_command(&command_str, cli.output)?;
+                    run_shell_command(&command_str, cli.output, cli.stream)?;
                 } else {
-                    run_watch_command(cli.cmd, cli.output)?;
+                    run_watch_command(cli.cmd, cli.output, cli.stream)?;
                 }
             }
         }
@@ -1653,7 +1645,7 @@ mod interrupt_capture_tests {
             .stdout(Stdio::piped()).stderr(Stdio::piped());
         isolate_command_group(&mut command);
         let child = command.spawn().expect("spawn test shell");
-        let (stdout, stderr, status, interrupted) = capture_interruptible_child(child, true).unwrap();
+        let (stdout, stderr, status, interrupted) = capture_interruptible_child(child, true, false).unwrap();
         assert!(status.success());
         assert!(!interrupted);
         assert_eq!(stdout, "first\nlast\n");
@@ -1829,6 +1821,34 @@ mod typed_stdin_tests {
 
     #[test]
     fn blank_source_rejected() {
-        assert!(run_typed_source("  \n  ", SourceType::Bash, None, None, true).is_err());
+        assert!(run_typed_source("  \n  ", SourceType::Bash, None, None, true, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod streaming_mode_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_flag_parses_in_both_output_modes() {
+        let cli = Cli::try_parse_from(["wcc", "--stream", "-o", "--", "echo", "hi"]).unwrap();
+        assert!(cli.stream);
+        assert!(cli.output);
+        let cli = Cli::try_parse_from(["wcc", "--stream", "-t", "sql"]).unwrap();
+        assert!(cli.stream);
+        assert!(!cli.output);
+    }
+
+    #[test]
+    fn streams_preserve_separate_stdout_and_stderr_until_eof() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf early; sleep 0.02; printf late; printf warning >&2"])
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        isolate_command_group(&mut command);
+        let child = command.spawn().unwrap();
+        let (out, err, status, _) = capture_interruptible_child(child, true, false).unwrap();
+        assert_eq!(out, "earlylate");
+        assert_eq!(err, "warning");
+        assert!(status.success());
     }
 }

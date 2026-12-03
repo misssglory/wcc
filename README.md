@@ -587,3 +587,42 @@ The reported exit code is `130` for user interruption, even if a Bash trap exits
 with status 0. Processes that ignore Ctrl+C are force-terminated after a 3-second
 grace period to avoid leaving `wcc` hanging. This does **not** change Ctrl+C
 behavior **inside** the editor: it still cancels editing.
+
+### Included-entry size histogram
+
+After creating an archive, `wcz` prints a size-sorted report of every included file and folder. Entries are ordered ascending by uncompressed source size, so the largest ones appear last. Each folder's size is the cumulative size of its included descendant files (ignored files are excluded); folder rows are informational and overlap their descendant file rows. Unicode histogram bars are scaled to the largest reported entry. The final archive summary still reports the compressed ZIP size.
+
+
+## Streaming command output (`--stream`)
+
+The original `-o` mode still prints the *final formatted clipboard report* once the
+command exits. Use the new `--stream` switch when downstream tools need to
+consume stdout/stderr as they arrive. No `wcc` status banners or duplicate final
+report are written to the streams in streaming mode.
+
+```bash
+# Live stdout/stderr, with the final formatted report saved to clipboard
+wcc --stream -- cargo build --release
+
+# Clean wrapper: live stdout and stderr, no clipboard changes or report footer
+wcc -o --stream -- cargo build --release
+
+# Stream Bash or SQL source from stdin (the input is source code, not process stdin)
+printf 'echo hello\n' | wcc -t bash -o --stream
+printf 'SELECT 1;\n' | wcc -t sql -o --stream
+
+# Preserve both streams when redirecting
+wcc -o --stream -- cargo build >build.stdout 2>build.stderr
+```
+
+`--stream` alone forwards live output and copies a completed report to clipboard.
+`-o --stream` forwards live output only (stdout to stdout, stderr to stderr),
+strips ANSI escapes, and does not touch clipboard. The wrapped command's exit
+status is propagated. Ctrl+C is forwarded to the command group and output is
+drained until its pipes close.
+
+The reader forwards chunks as soon as the child flushes, even if they do not
+contain a newline; incomplete UTF-8 characters are reassembled across chunks.
+Programs that buffer their own stdout still control when data becomes available.
+`wcc -- cmd` uses pipes rather than a PTY, so full-screen terminal programs
+may behave differently.
